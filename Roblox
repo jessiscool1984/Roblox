@@ -1,0 +1,363 @@
+{
+  "name": "roblox-lite",
+  "version": "0.1.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "ws": "^8.13.0",
+    "vm2": "^3.9.17",
+    "nanoid": "^4.0.2"
+  }
+} // server.js
+const express = require('express');
+const http = require('http');
+const WebSocket = require('ws');
+const { NodeVM } = require('vm2');
+const { readFileSync } = require('fs');
+const { join } = require('path');
+const { nanoid } = require('nanoid');
+
+const PORT = process.env.PORT || 3000;
+const app = express();
+app.use(express.static('public'));
+
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ server });
+
+/*
+Simple in-memory state:
+- games: map gameId -> {scriptVM, objects}
+- clients: map clientId -> ws
+This is a demo only (no persistence, no auth)
+*/
+const games = new Map();
+const clients = new Map();
+
+// Utility: broadcast to clients in a game's room
+function broadcastToGame(gameId, msgObj) {
+  const msg = JSON.stringify(msgObj);
+  for (const [id, wsInfo] of clients) {
+    if (wsInfo.gameId === gameId && wsInfo.ws.readyState === WebSocket.OPEN) {
+      wsInfo.ws.send(msg);
+    }
+  }
+}
+
+// Load a game script file (synchronously here for demo)
+function loadGame(gameId, filePath) {
+  // Basic sandbox with limited API
+  const vm = new NodeVM({
+    console: 'inherit',
+    sandbox: {},
+    timeout: 2000,
+    require: {
+      external: false,
+      builtin: []
+    }
+  });
+
+  const scriptCode = readFileSync(filePath, 'utf8');
+  // The game module should export init(update, broadcast, getState)
+  const exported = vm.run(scriptCode, filePath);
+  const gameState = {
+    objects: {},
+    tick: 0
+  };
+
+  games.set(gameId, {
+    vm,
+    exported,
+    state: gameState,
+    interval: null
+  });
+
+  // Start a simple tick loop for the game
+  const game = games.get(gameId);
+  if (game.exported && typeof game.exported.init === 'function') {
+    try {
+      // init(update, broadcast, getState)
+      game.exported.init(
+        // update(objId, data)
+        (objId, data) => {
+          game.state.objects[objId] = Object.assign(game.state.objects[objId] || {}, data);
+          broadcastToGame(gameId, { type: 'object_update', objId, data: game.state.objects[objId] });
+        },
+        // broadcast(event)
+        (evt) => broadcastToGame(gameId, { type: 'event', event: evt }),
+        // getState()
+        () => ({ ...game.state })
+      );
+    } catch (e) {
+      console.error('Game init error', e);
+    }
+  }
+
+  // Tick loop (server authoritative simulation step)
+  game.interval = setInterval(() => {
+    game.state.tick++;
+    try {
+      if (game.exported && typeof game.exported.step === 'function') {
+        game.exported.step(game.state.tick);
+      }
+    } catch (e) {
+      console.error('Game step error', e);
+    }
+  }, 100); // 10 ticks/sec
+}
+
+// For demo: load one example game at startup
+loadGame('example', join(__dirname, 'games', 'example-game.js'));
+
+// WebSocket protocol: simple JSON messages
+// Client messages:
+// {type: 'join', gameId, clientName}
+// {type: 'player_input', action, payload}
+// Server messages:
+// {type: 'joined', clientId, gameState}
+// {type: 'object_update', objId, data}
+// {type: 'event', event}
+wss.on('connection', (ws) => {
+  const clientId = nanoid(8);
+  clients.set(clientId, { ws, gameId: null, name: null });
+
+  ws.on('message', (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch (e) { return; }
+
+    const clientInfo = clients.get(clientId);
+
+    if (msg.type === 'join') {
+      const gameId = msg.gameId || 'example';
+      clientInfo.gameId = gameId;
+      clientInfo.name = msg.clientName || 'Anon';
+
+      // Send current game state to the client
+      const game = games.get(gameId);
+      const payload = game ? game.state : { objects: {} };
+      ws.send(JSON.stringify({ type: 'joined', clientId, gameState: payload }));
+      // notify others
+      broadcastToGame(gameId, { type: 'event', event: { kind: 'player_joined', id: clientId, name: clientInfo.name }});
+      return;
+    }
+
+    if (msg.type === 'player_input') {
+      const gameId = clientInfo.gameId;
+      const game = games.get(gameId);
+      if (!game) return;
+      // Forward to game script if it exposes handleInput
+      try {
+        if (game.exported && typeof game.exported.handleInput === 'function') {
+          // Keep inputs minimal and validated in the game script
+          game.exported.handleInput(clientId, msg.action, msg.payload || {});
+        }
+      } catch (e) {
+        console.error('handleInput error', e);
+      }
+    }
+  });
+
+  ws.on('close', () => {
+    const info = clients.get(clientId) || {};
+    if (info.gameId) {
+      broadcastToGame(info.gameId, { type: 'event', event: { kind: 'player_left', id: clientId }});
+    }
+    clients.delete(clientId);
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`Server running on http://localhost:${PORT}`);
+}); // games/example-game.js
+// Exports a minimal game module: init(update,broadcast,getState), step(tick), handleInput(...)
+module.exports = {
+  init(update, broadcast, getState) {
+    // create a single cube object
+    update('cube1', { x: 0, y: 0.5, z: 0, rotY: 0, color: 0x44aa88 });
+    // announce
+    broadcast({ kind: 'message', text: 'Example game started' });
+  },
+
+  step(tick) {
+    // Rotate cube slowly
+    const st = this; // unused, but accessible if needed
+    // For demo: mutate object via global update stored in closure? We don't have closure here,
+    // so rely on update passed during init: store last update ref if needed.
+    // Simpler: we can access global 'update' via closure if we capture it in init.
+    // But with vm2 run each exported function can close over the same update.
+  },
+
+  // We'll use the closure method: overwrite init to capture update
+  // (vm2 preserves closure). To keep the file minimal, do as below:
+  // The functions above will be replaced in module exports in runtime in this file.
+};
+
+// We'll patch exports to capture the update function and implement step & handleInput
+module.exports.init = (function() {
+  let _update, _broadcast, _getState;
+  module.exports._internal = {}; // for debug
+
+  return function(update, broadcast, getState) {
+    _update = update; _broadcast = broadcast; _getState = getState;
+    module.exports._internal.update = _update;
+    // create a cube
+    _update('cube1', { x: 0, y: 0.5, z: 0, rotY: 0, color: 0x44aa88 });
+    _broadcast({ kind: 'message', text: 'Example game initialized.' });
+  };
+})();
+
+module.exports.step = function(tick) {
+  // rotate cube
+  const state = module.exports._internal;
+  if (state && state.update) {
+    // read previous state via getState if needed (omitted here)
+    // For demo: rotate by small amount
+    // Read current from getState
+    try {
+      const st = module.exports._internal;
+      const gs = typeof module.exports._internal.getState === 'function' ? module.exports._internal.getState() : null;
+    } catch(e){}
+    // We'll just increment rotY using an internal store
+    state._rot = (state._rot || 0) + 0.04;
+    state.update('cube1', { rotY: state._rot });
+  }
+};
+
+module.exports.handleInput = function(playerId, action, payload) {
+  // accept simple move commands: {dx, dz}
+  if (action === 'move') {
+    const st = module.exports._internal;
+    // Ideally: we should read the current object position from a getState function. For this demo,
+    // we'll store positions locally in _pos
+    st._pos = st._pos || { x: 0, y: 0.5, z: 0 };
+    st._pos.x += (payload.dx || 0);
+    st._pos.z += (payload.dz || 0);
+    st.update('cube1', { x: st._pos.x, z: st._pos.z });
+  }
+};<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Roblox-lite</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body, html { margin:0; height:100%; overflow:hidden; background:#222; color:#ddd; font-family: Arial, sans-serif; }
+    #ui { position:absolute; z-index:10; left:10px; top:10px; background:rgba(0,0,0,0.4); padding:8px; border-radius:6px;}
+    #canvas { width:100%; height:100%; display:block; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <input id="name" placeholder="Your name" />
+    <button id="join">Join Example Game</button>
+    <button id="left">Move Left</button>
+    <button id="right">Move Right</button>
+    <div id="log"></div>
+  </div>
+  <canvas id="canvas"></canvas>
+
+  <!-- three.js from CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.min.js"></script>
+
+  <script src="/client.js"></script>
+</body>
+</html>// public/client.js
+(() => {
+  const wsUrl = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host;
+  const ws = new WebSocket(wsUrl);
+  let clientId = null;
+  let gameState = { objects: {} };
+
+  const logEl = (t) => { const d=document.getElementById('log'); d.innerText = JSON.stringify(t); };
+
+  ws.addEventListener('open', () => console.log('ws open'));
+  ws.addEventListener('message', (m) => {
+    let msg = JSON.parse(m.data);
+    if (msg.type === 'joined') {
+      clientId = msg.clientId;
+      gameState = msg.gameState;
+      logEl({status: 'joined', clientId, gameState});
+    } else if (msg.type === 'object_update') {
+      gameState.objects[msg.objId] = Object.assign(gameState.objects[msg.objId] || {}, msg.data);
+      applyObjectUpdate(msg.objId, gameState.objects[msg.objId]);
+    } else if (msg.type === 'event') {
+      console.log('event', msg.event);
+    }
+  });
+
+  function joinGame() {
+    const name = document.getElementById('name').value || 'Player';
+    ws.send(JSON.stringify({ type: 'join', gameId: 'example', clientName: name }));
+  }
+
+  function sendMove(dx, dz) {
+    ws.send(JSON.stringify({ type: 'player_input', action: 'move', payload: { dx, dz } }));
+  }
+
+  document.getElementById('join').addEventListener('click', joinGame);
+  document.getElementById('left').addEventListener('click', () => sendMove(-0.2, 0));
+  document.getElementById('right').addEventListener('click', () => sendMove(0.2, 0));
+
+  // --- three.js scene setup ---
+  const canvas = document.getElementById('canvas');
+  const renderer = new THREE.WebGLRenderer({canvas, antialias:true});
+  const fov = 60;
+  const camera = new THREE.PerspectiveCamera(fov, 2, 0.1, 100);
+  camera.position.set(2,2,5);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x222222);
+
+  const light = new THREE.DirectionalLight(0xffffff, 1);
+  light.position.set(5,10,7.5);
+  scene.add(light);
+  scene.add(new THREE.AmbientLight(0x404040));
+
+  // ground
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(20,20), new THREE.MeshStandardMaterial({color:0x333333}));
+  ground.rotation.x = -Math.PI/2;
+  scene.add(ground);
+
+  const objects = {}; // map objId -> mesh
+
+  function applyObjectUpdate(objId, data) {
+    let m = objects[objId];
+    if (!m) {
+      const geom = new THREE.BoxGeometry(1,1,1);
+      const mat = new THREE.MeshStandardMaterial({ color: data.color || 0x44aa88 });
+      m = new THREE.Mesh(geom, mat);
+      scene.add(m);
+      objects[objId] = m;
+    }
+    if (typeof data.x === 'number') m.position.x = data.x;
+    if (typeof data.y === 'number') m.position.y = data.y;
+    if (typeof data.z === 'number') m.position.z = data.z;
+    if (typeof data.rotY === 'number') m.rotation.y = data.rotY;
+    if (typeof data.color === 'number') m.material.color.setHex(data.color);
+  }
+
+  // Handle resize
+  function resizeRendererToDisplaySize(renderer) {
+    const canvas = renderer.domElement;
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    const needResize = canvas.width !== width || canvas.height !== height;
+    if (needResize) renderer.setSize(width, height, false);
+    return needResize;
+  }
+
+  function render() {
+    if (resizeRendererToDisplaySize(renderer)) {
+      const canvas = renderer.domElement;
+      camera.aspect = canvas.clientWidth / canvas.clientHeight;
+      camera.updateProjectionMatrix();
+    }
+    renderer.render(scene, camera);
+    requestAnimationFrame(render);
+  }
+  requestAnimationFrame(render);
+})();
